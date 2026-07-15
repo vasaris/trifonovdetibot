@@ -264,18 +264,27 @@ async def cmd_id(m: Message) -> None:
 @dp.message(Command("help"))
 async def cmd_help(m: Message) -> None:
     await m.answer(
-        "<b>Команды</b>\n"
-        "/task &lt;текст&gt; — новая задача (в общем чате)\n"
-        "/list — открытые задачи\n"
-        "/due &lt;id&gt; &lt;срок&gt; — задать/изменить срок\n"
-        "/del &lt;id&gt; — удалить задачу\n"
-        "/bind — привязать общий чат (выполнить в группе)\n"
-        "/seed — загрузить стартовый список (один раз)\n"
-        "/id — узнать свой id\n\n"
-        "<b>Форматы срока:</b> <code>сегодня</code>, <code>завтра 15:00</code>, "
-        "<code>20.07</code>, <code>20.07 18:30</code>\n\n"
-        "<b>Напоминания в личку:</b> за сутки до срока, в срок, дальше раз в день "
-        f"до выполнения. Задачи без срока — пинок каждый день в {NAG_HOUR}:00."
+        "📌 <b>Поставить задачу</b>\n"
+        "<code>/task Купить форму на физкультуру</code>\n"
+        "Дальше кнопки: кому → срок. Исполнителю придёт уведомление в личку.\n\n"
+        "📋 <b>Посмотреть задачи</b>\n"
+        "/list — все открытые, с номерами и сроками.\n"
+        "У каждой кнопки: ✅ выполнить, 🗑 удалить.\n\n"
+        "✏️ <b>Изменить задачу</b> (номер — из /list)\n"
+        "<code>/edit 3 Новый текст задачи</code> — переписать текст\n"
+        "<code>/assign 3</code> — передать другому (кнопки)\n"
+        "<code>/due 3 завтра 15:00</code> — задать или изменить срок\n\n"
+        "🗑 <b>Удалить</b>\n"
+        "<code>/del 3</code> — или кнопка 🗑 в /list\n\n"
+        "⏰ <b>Форматы срока</b>\n"
+        "<code>сегодня</code> · <code>завтра 15:00</code> · "
+        "<code>20.07</code> · <code>20.07 18:30</code>\n\n"
+        "🔔 <b>Напоминания</b> — исполнителю в личку:\n"
+        "за сутки до срока, в срок, дальше раз в день до выполнения. "
+        f"Без срока — каждый день в {NAG_HOUR}:00.\n"
+        "В напоминании кнопки: ✅ Готово · +1 день · +3 дня.\n"
+        "Когда задача закрыта — уведомление в общий чат.\n\n"
+        "⚙️ /bind — привязать общий чат · /seed — стартовый список · /id — свой id"
     )
 
 
@@ -406,6 +415,82 @@ async def cmd_due(m: Message, command: CommandObject) -> None:
     )
     db.commit()
     await m.reply(f"⏰ {task_line(get_task(tid))}")
+
+
+@dp.message(Command("edit"))
+async def cmd_edit(m: Message, command: CommandObject) -> None:
+    if not allowed(m.from_user.id):
+        return
+    args = (command.args or "").split(maxsplit=1)
+    if len(args) < 2 or not args[0].isdigit():
+        await m.reply("Формат: /edit 3 Новый текст задачи")
+        return
+    tid = int(args[0])
+    r = get_task(tid)
+    if not r or r["done"]:
+        await m.reply("Нет такой открытой задачи.")
+        return
+    db.execute("UPDATE tasks SET text=? WHERE id=?", (args[1].strip(), tid))
+    db.commit()
+    await m.reply(f"✏️ {task_line(get_task(tid))}")
+
+
+def kb_reassign(tid: int) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"→ {name}", callback_data=f"ra:{tid}:{uid}")]
+        for uid, name in USERS.items()
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("assign"))
+async def cmd_assign(m: Message, command: CommandObject) -> None:
+    if not allowed(m.from_user.id):
+        return
+    arg = (command.args or "").strip()
+    if not arg.isdigit():
+        await m.reply("Формат: /assign 3")
+        return
+    r = get_task(int(arg))
+    if not r or r["done"]:
+        await m.reply("Нет такой открытой задачи.")
+        return
+    await m.reply(
+        f"👤 Кому передать?\n#{r['id']} {esc(r['text'])}",
+        reply_markup=kb_reassign(r["id"]),
+    )
+
+
+@dp.callback_query(F.data.startswith("ra:"))
+async def cb_reassign(c: CallbackQuery) -> None:
+    if not allowed(c.from_user.id):
+        await c.answer()
+        return
+    _, tid, uid = c.data.split(":")
+    tid, uid = int(tid), int(uid)
+    r = get_task(tid)
+    if not r or r["done"]:
+        await c.answer("Уже закрыта или удалена", show_alert=True)
+        return
+    db.execute(
+        "UPDATE tasks SET assignee=?, last_notified=NULL WHERE id=?", (uid, tid)
+    )
+    db.commit()
+    r = get_task(tid)
+    await c.message.edit_text(f"👤 {task_line(r)}")
+    await announce(
+        c.bot,
+        f"👤 Задача теперь у <b>{uname(uid)}</b>: {esc(r['text'])}",
+        exclude_chat=c.message.chat.id,
+    )
+    if uid != c.from_user.id:
+        await dm(
+            c.bot, uid,
+            f"📨 <b>{uname(c.from_user.id)}</b> передал(а) тебе задачу:\n"
+            f"{esc(r['text'])}\nСрок: {fmt_due(r['due'])}",
+            kb_remind(tid, bool(r["due"])),
+        )
+    await c.answer()
 
 
 @dp.message(Command("del"))
